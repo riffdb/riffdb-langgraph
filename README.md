@@ -39,6 +39,34 @@ both `RIFFDB_LANGGRAPH_TRUST_ROOT` and `RIFFDB_LANGGRAPH_SERVER_NAME`)
 described in [DESIGN.md](DESIGN.md); it is never embedded in the checkpointer
 URI.
 
+## Deploying from an Installed Distribution
+
+Built wheels and source distributions include the exact version-bound
+`riffdb.application.json`, `riffdb.application.lock.json`, `riffdb/` contract
+and query sources, and `generated/` artifacts. You do not need a repository
+checkout to deploy the adapter schema and provision its role:
+
+```bash
+LANGGRAPH_APP_DIR="$(python -m riffdb_langgraph.deployment)"
+riffdb application check "$LANGGRAPH_APP_DIR/riffdb.application.json"
+riffdb application deploy \
+  "$LANGGRAPH_APP_DIR/riffdb.application.json" \
+  --endpoint https://riffdbd:7443 \
+  --database langgraph \
+  --provision-role LangGraphCheckpointer \
+  --tls-trust-root /etc/riffdb/tls/ca.pem \
+  --tls-server-name riffdbd \
+  --credential-file /etc/riffdb/credentials/admin.cred \
+  --deployment-dir /var/lib/riffdb-langgraph/deployments \
+  --credential-output /etc/riffdb/credentials/langgraph.cred
+```
+
+In Python code, `riffdb_langgraph.deployment_root()` returns the `Path` to the
+installed deployment directory, and `riffdb_langgraph.copy_deployment_tree(dst)`
+(or `python -m riffdb_langgraph.deployment --copy-to <dir>`) materializes a
+writable copy when needed. Always deploy the artifacts packaged in the installed
+adapter release rather than cloning the repository default branch.
+
 ## Development and Verification
 
 ```bash

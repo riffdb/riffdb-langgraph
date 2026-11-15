@@ -73,6 +73,7 @@ jobs:
           bundle_dir="$RUNNER_TEMP/riffdb-release/riffdb-${version}-x86_64-unknown-linux-gnu"
           [[ "$(tr -d '\n' < "$bundle_dir/REVISION")" == "$riffdb_rev" ]]
           "$bundle_dir/bin/riffdb" application check
+          printf '%s\n' "$bundle_dir/bin" >>"$GITHUB_PATH"
 
           printf 'release_tag=%s\n' "$release_tag" >>"$GITHUB_OUTPUT"
           printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"

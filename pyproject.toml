@@ -15,6 +15,9 @@ dependencies = [
   "riffdb~=0.2.5",
 ]
 
+[project.scripts]
+riffdb-langgraph-deployment = "riffdb_langgraph.deployment:main"
+
 [dependency-groups]
 dev = [
   "langgraph>=1.0.0",
@@ -25,8 +28,31 @@ dev = [
   "ruff>=0.12,<0.13",
 ]
 
+[tool.hatch.build.targets.sdist]
+include = [
+  "README.md",
+  "hatch_build.py",
+  "pyproject.toml",
+  "riffdb.application.json",
+  "riffdb.application.lock.json",
+  "riffdb.toml",
+  "riffdb/**",
+  "generated/**",
+  "src/riffdb_langgraph/**",
+  "tests/**",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/riffdb_langgraph"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+[tool.hatch.build.targets.wheel.force-include]
+"riffdb.application.json" = "riffdb_langgraph/_deployment/riffdb.application.json"
+"riffdb.application.lock.json" = "riffdb_langgraph/_deployment/riffdb.application.lock.json"
+"riffdb.toml" = "riffdb_langgraph/_deployment/riffdb.toml"
+"riffdb" = "riffdb_langgraph/_deployment/riffdb"
+"generated" = "riffdb_langgraph/_deployment/generated"
 
 [tool.pytest.ini_options]
 addopts = "-ra"
