@@ -154,11 +154,7 @@ def test_built_wheel_and_sdist_package_deployable_application_artifacts_without_
         # Make site-packages completely read-only BEFORE first import/invocation.
         chmod_tree_readonly(clean_site)
         try:
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith("RIFFDB_")
-            }
+            env = {k: v for k, v in os.environ.items() if not k.startswith("RIFFDB_")}
             env["PYTHONPATH"] = str(clean_site)
             proc = subprocess.run(
                 [sys.executable, "-m", "riffdb_langgraph.deployment"],
@@ -278,12 +274,12 @@ def test_deployment_extraction_refuses_symlinks_isolates_versions_and_supports_c
 
     # 3. Private temporary deployment trees have explicit lifetime management and version isolation.
     with (
-        temporary_deployment_tree(version_tag="0.2.5") as tree_v1,
-        temporary_deployment_tree(version_tag="0.2.6") as tree_v2,
+        temporary_deployment_tree(version_tag="0.3.0") as tree_v1,
+        temporary_deployment_tree(version_tag="0.3.1") as tree_v2,
     ):
         assert tree_v1 != tree_v2
-        assert "0.2.5" in tree_v1.name
-        assert "0.2.6" in tree_v2.name
+        assert "0.3.0" in tree_v1.name
+        assert "0.3.1" in tree_v2.name
         assert (tree_v1.stat().st_mode & 0o777) == 0o700
         assert (tree_v2.stat().st_mode & 0o777) == 0o700
         assert (tree_v1 / "riffdb.application.lock.json").is_file()
@@ -299,4 +295,3 @@ def test_deployment_extraction_refuses_symlinks_isolates_versions_and_supports_c
     assert all(r == shared_dest.resolve() for r in results)
     assert (shared_dest / "riffdb.application.lock.json").is_file()
     assert (shared_dest / "src" / "riffdb_langgraph" / "generated" / "client.py").is_file()
-

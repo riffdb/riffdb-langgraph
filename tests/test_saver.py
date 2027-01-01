@@ -370,6 +370,26 @@ class FakeLangGraphClient:
         ]
         return [SimpleNamespace(value=SimpleNamespace(writes=tuple(writes)))]
 
+    def list_thread_transcript_entry_keys_pages(
+        self, params: Any, *, max_pages: int = 1024, options: Any = None
+    ) -> list[SimpleNamespace]:
+        _ = (params, max_pages, options)
+        return [SimpleNamespace(value=SimpleNamespace(entries=()))]
+
+    def list_thread_transcripts_pages(
+        self, params: Any, *, max_pages: int = 1024, options: Any = None
+    ) -> list[SimpleNamespace]:
+        _ = (params, max_pages, options)
+        return [SimpleNamespace(value=SimpleNamespace(transcripts=()))]
+
+    def delete_transcript_entries(self, inp: Any) -> SimpleNamespace:
+        _ = inp
+        return SimpleNamespace(commit_sequence=self._next_seq())
+
+    def delete_transcripts(self, inp: Any) -> SimpleNamespace:
+        _ = inp
+        return SimpleNamespace(commit_sequence=self._next_seq())
+
 
 def _make_saver() -> tuple[RiffDBCheckpointSaver, FakeLangGraphClient]:
     saver = RiffDBCheckpointSaver("riffdb://langgraph-development")

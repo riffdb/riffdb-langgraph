@@ -12,13 +12,14 @@
   "migrations": [],
   "query_modules": [
     {
-      "name": "riffdb_langgraph",
+      "name": "langgraph",
       "version": 1,
       "queries": [
         { "name": "GetCheckpointBlobs", "source": "riffdb/queries/get_checkpoint_blobs.riffq" },
         { "name": "GetCheckpointById", "source": "riffdb/queries/get_checkpoint_by_id.riffq" },
         { "name": "GetLatestCheckpoint", "source": "riffdb/queries/get_latest_checkpoint.riffq" },
         { "name": "GetParentPendingSends", "source": "riffdb/queries/get_parent_pending_sends.riffq" },
+        { "name": "GetTranscriptMeta", "source": "riffdb/queries/get_transcript_meta.riffq" },
         { "name": "ListCheckpointsByScope", "source": "riffdb/queries/list_checkpoints_by_scope.riffq" },
         { "name": "ListCheckpointsByScopeBefore", "source": "riffdb/queries/list_checkpoints_by_scope_before.riffq" },
         { "name": "ListCheckpointsByThread", "source": "riffdb/queries/list_checkpoints_by_thread.riffq" },
@@ -27,7 +28,10 @@
         { "name": "ListCheckpointsByThreadNsBefore", "source": "riffdb/queries/list_checkpoints_by_thread_ns_before.riffq" },
         { "name": "ListThreadBlobKeys", "source": "riffdb/queries/list_thread_blob_keys.riffq" },
         { "name": "ListThreadCheckpointKeys", "source": "riffdb/queries/list_thread_checkpoint_keys.riffq" },
-        { "name": "ListThreadWriteKeys", "source": "riffdb/queries/list_thread_write_keys.riffq" }
+        { "name": "ListThreadTranscriptEntryKeys", "source": "riffdb/queries/list_thread_transcript_entry_keys.riffq" },
+        { "name": "ListThreadTranscripts", "source": "riffdb/queries/list_thread_transcripts.riffq" },
+        { "name": "ListThreadWriteKeys", "source": "riffdb/queries/list_thread_write_keys.riffq" },
+        { "name": "ListTranscriptEntries", "source": "riffdb/queries/list_transcript_entries.riffq" }
       ]
     }
   ],
@@ -42,6 +46,7 @@
         "GetCheckpointById",
         "GetLatestCheckpoint",
         "GetParentPendingSends",
+        "GetTranscriptMeta",
         "ListCheckpointsByScope",
         "ListCheckpointsByScopeBefore",
         "ListCheckpointsByThread",
@@ -50,16 +55,23 @@
         "ListCheckpointsByThreadNsBefore",
         "ListThreadBlobKeys",
         "ListThreadCheckpointKeys",
-        "ListThreadWriteKeys"
+        "ListThreadTranscriptEntryKeys",
+        "ListThreadTranscripts",
+        "ListThreadWriteKeys",
+        "ListTranscriptEntries"
       ],
       "commands": [
         "DeleteCheckpointBlobs",
         "DeleteCheckpoints",
         "DeleteCheckpointWrites",
+        "DeleteTranscriptEntries",
+        "DeleteTranscripts",
         "PutCheckpoint",
         "PutCheckpointBlobs",
         "PutCheckpointWithBlobs",
-        "PutCheckpointWrites"
+        "PutCheckpointWrites",
+        "PutTranscriptEntries",
+        "PutTranscriptMeta"
       ],
       "event_streams": [],
       "watch_queries": [],
@@ -75,6 +87,7 @@
         "GetCheckpointById",
         "GetLatestCheckpoint",
         "GetParentPendingSends",
+        "GetTranscriptMeta",
         "ListCheckpointsByScope",
         "ListCheckpointsByScopeBefore",
         "ListCheckpointsByThread",
@@ -83,16 +96,23 @@
         "ListCheckpointsByThreadNsBefore",
         "ListThreadBlobKeys",
         "ListThreadCheckpointKeys",
-        "ListThreadWriteKeys"
+        "ListThreadTranscriptEntryKeys",
+        "ListThreadTranscripts",
+        "ListThreadWriteKeys",
+        "ListTranscriptEntries"
       ],
       "commands": [
         "DeleteCheckpointBlobs",
         "DeleteCheckpoints",
         "DeleteCheckpointWrites",
+        "DeleteTranscriptEntries",
+        "DeleteTranscripts",
         "PutCheckpoint",
         "PutCheckpointBlobs",
         "PutCheckpointWithBlobs",
-        "PutCheckpointWrites"
+        "PutCheckpointWrites",
+        "PutTranscriptEntries",
+        "PutTranscriptMeta"
       ],
       "event_streams": [],
       "watch_queries": [],
@@ -108,6 +128,7 @@
         "GetCheckpointById",
         "GetLatestCheckpoint",
         "GetParentPendingSends",
+        "GetTranscriptMeta",
         "ListCheckpointsByScope",
         "ListCheckpointsByScopeBefore",
         "ListCheckpointsByThread",
@@ -116,16 +137,23 @@
         "ListCheckpointsByThreadNsBefore",
         "ListThreadBlobKeys",
         "ListThreadCheckpointKeys",
-        "ListThreadWriteKeys"
+        "ListThreadTranscriptEntryKeys",
+        "ListThreadTranscripts",
+        "ListThreadWriteKeys",
+        "ListTranscriptEntries"
       ],
       "commands": [
         "DeleteCheckpointBlobs",
         "DeleteCheckpoints",
         "DeleteCheckpointWrites",
+        "DeleteTranscriptEntries",
+        "DeleteTranscripts",
         "PutCheckpoint",
         "PutCheckpointBlobs",
         "PutCheckpointWithBlobs",
-        "PutCheckpointWrites"
+        "PutCheckpointWrites",
+        "PutTranscriptEntries",
+        "PutTranscriptMeta"
       ],
       "event_streams": [],
       "watch_queries": [],

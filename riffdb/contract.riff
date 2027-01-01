@@ -114,6 +114,73 @@ contract RiffDBLangGraph version 1 {
     delete_policy no_inbound
   }
 
+  entity Transcript {
+    key (
+      scope: string<32>,
+      thread_id: string<256>,
+      checkpoint_ns: string<256>,
+      transcript_id: string<256>
+    )
+    field parent_transcript_id: optional<string<256>>
+    field fork_seq: optional<i64>
+    field last_seq: i64
+    field initialized: bool
+    index by_thread (scope, thread_id, checkpoint_ns, transcript_id)
+    delete_policy no_inbound
+  }
+
+  entity TranscriptEntry {
+    key (
+      scope: string<32>,
+      thread_id: string<256>,
+      checkpoint_ns: string<256>,
+      transcript_id: string<256>,
+      seq: i64
+    )
+    field message_id: string<256>
+    field serde_type: string<64>
+    field payload: bytes<262144>
+    field initialized: bool
+    index by_transcript_seq (scope, thread_id, checkpoint_ns, transcript_id, seq)
+    index by_thread (scope, thread_id, checkpoint_ns, transcript_id, seq)
+    delete_policy no_inbound
+  }
+
+  entity TranscriptEntryInput {
+    key (
+      scope: string<32>,
+      thread_id: string<256>,
+      checkpoint_ns: string<256>,
+      transcript_id: string<256>,
+      seq: i64
+    )
+    field message_id: string<256>
+    field serde_type: string<64>
+    field payload: bytes<262144>
+    delete_policy no_inbound
+  }
+
+  entity TranscriptKeyInput {
+    key (
+      scope: string<32>,
+      thread_id: string<256>,
+      checkpoint_ns: string<256>,
+      transcript_id: string<256>
+    )
+    delete_policy no_inbound
+  }
+
+  entity TranscriptEntryKeyInput {
+    key (
+      scope: string<32>,
+      thread_id: string<256>,
+      checkpoint_ns: string<256>,
+      transcript_id: string<256>,
+      seq: i64
+    )
+    delete_policy no_inbound
+  }
+
   aggregate Checkpoints {
     root Checkpoint
     child CheckpointBlob
@@ -122,6 +189,16 @@ contract RiffDBLangGraph version 1 {
     child CheckpointKeyInput
     child CheckpointBlobKeyInput
     child CheckpointWriteKeyInput
+    partition_by scope
+    conflict_key (scope, thread_id)
+  }
+
+  aggregate Transcripts {
+    root Transcript
+    child TranscriptEntry
+    child TranscriptEntryInput
+    child TranscriptKeyInput
+    child TranscriptEntryKeyInput
     partition_by scope
     conflict_key (scope, thread_id)
   }
@@ -168,7 +245,7 @@ contract RiffDBLangGraph version 1 {
     input checkpoint_payload: bytes<262144>
     input metadata_serde_type: string<64>
     input metadata_payload: bytes<65536>
-    input blobs: list<CheckpointBlob, 1..128> aggregate_bytes <= 2097152
+    input blobs: list<CheckpointBlob, 1..128> aggregate_bytes <= 1572864
     idempotency_key request_id
     init_or_mutate Checkpoint(
       scope, thread_id, checkpoint_ns, checkpoint_id
@@ -208,7 +285,7 @@ contract RiffDBLangGraph version 1 {
     input scope: string<32>
     input thread_id: string<256>
     input checkpoint_ns: string<256>
-    input blobs: list<CheckpointBlob, 1..128> aggregate_bytes <= 2097152
+    input blobs: list<CheckpointBlob, 1..128> aggregate_bytes <= 1835008
     idempotency_key request_id
     for blob in blobs {
       init_or_mutate CheckpointBlob(
@@ -233,7 +310,7 @@ contract RiffDBLangGraph version 1 {
     input thread_id: string<256>
     input checkpoint_ns: string<256>
     input checkpoint_id: string<128>
-    input writes: list<CheckpointWriteInput, 1..256> aggregate_bytes <= 2097152
+    input writes: list<CheckpointWriteInput, 1..256> aggregate_bytes <= 1835008
     idempotency_key request_id
     for item in writes {
       observe_or_initialize CheckpointWrite(
@@ -296,5 +373,82 @@ contract RiffDBLangGraph version 1 {
       ) as w else WriteMissing {}
     }
     return WritesDeleted {}
+  }
+
+  command PutTranscriptMeta {
+    input request_id: string<128>
+    input scope: string<32>
+    input thread_id: string<256>
+    input checkpoint_ns: string<256>
+    input transcript_id: string<256>
+    input parent_transcript_id: optional<string<256>>
+    input fork_seq: optional<i64>
+    input last_seq: i64
+    idempotency_key request_id
+    init_or_mutate Transcript(
+      scope, thread_id, checkpoint_ns, transcript_id
+    ) as t initialize {
+      parent_transcript_id: parent_transcript_id,
+      fork_seq: fork_seq,
+      last_seq: last_seq,
+      initialized: true,
+    }
+    overwrite t.last_seq = last_seq
+    return TranscriptMetaStored {}
+  }
+
+  bulk command PutTranscriptEntries {
+    input request_id: string<128>
+    input scope: string<32>
+    input thread_id: string<256>
+    input checkpoint_ns: string<256>
+    input entries: list<TranscriptEntryInput, 1..128> aggregate_bytes <= 1048576
+    idempotency_key request_id
+    for item in entries {
+      observe_or_initialize TranscriptEntry(
+        scope, thread_id, checkpoint_ns, item.transcript_id, item.seq
+      ) as entry initialize {
+        message_id: item.message_id,
+        serde_type: item.serde_type,
+        payload: item.payload,
+        initialized: false,
+      }
+      decide entry {
+        when entry.initialized == true => reject TranscriptConflict {}
+        else => apply {
+          overwrite entry.message_id = item.message_id
+          overwrite entry.serde_type = item.serde_type
+          overwrite entry.payload = item.payload
+          overwrite entry.initialized = true
+        }
+      }
+    }
+    return TranscriptEntriesStored {}
+  }
+
+  bulk command DeleteTranscripts {
+    input request_id: string<128>
+    input scope: string<32>
+    input keys: list<TranscriptKeyInput, 1..256>
+    idempotency_key request_id
+    for k in keys {
+      delete Transcript(
+        scope, k.thread_id, k.checkpoint_ns, k.transcript_id
+      ) as t else TranscriptMissing {}
+    }
+    return TranscriptsDeleted {}
+  }
+
+  bulk command DeleteTranscriptEntries {
+    input request_id: string<128>
+    input scope: string<32>
+    input keys: list<TranscriptEntryKeyInput, 1..256>
+    idempotency_key request_id
+    for k in keys {
+      delete TranscriptEntry(
+        scope, k.thread_id, k.checkpoint_ns, k.transcript_id, k.seq
+      ) as e else TranscriptEntryMissing {}
+    }
+    return TranscriptEntriesDeleted {}
   }
 }

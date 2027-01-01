@@ -1,0 +1,22 @@
+query ListThreadTranscriptEntryKeys(
+    $scope: TranscriptEntry.scope,
+    $thread_id: TranscriptEntry.thread_id,
+    $limit: Limit<256> = 256,
+    $after: Cursor?,
+) {
+    many entries from TranscriptEntry
+        where scope == $scope
+          && thread_id == $thread_id
+        order by checkpoint_ns asc, transcript_id asc, seq asc
+        take $limit after $after
+
+    return Found {
+        entries: entries {
+            thread_id
+            checkpoint_ns
+            transcript_id
+            seq
+        }
+    }
+    outcomes Found
+}

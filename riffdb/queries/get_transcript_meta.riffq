@@ -1,0 +1,22 @@
+query GetTranscriptMeta(
+    $scope: Transcript.scope,
+    $thread_id: Transcript.thread_id,
+    $checkpoint_ns: Transcript.checkpoint_ns,
+    $transcript_id: Transcript.transcript_id,
+) {
+    maybe transcript from Transcript
+        where scope == $scope
+          && thread_id == $thread_id
+          && checkpoint_ns == $checkpoint_ns
+          && transcript_id == $transcript_id
+
+    return Found {
+        transcript: transcript {
+            transcript_id
+            parent_transcript_id
+            fork_seq
+            last_seq
+        }
+    }
+    outcomes Found
+}

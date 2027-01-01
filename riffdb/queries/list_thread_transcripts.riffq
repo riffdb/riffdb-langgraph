@@ -1,0 +1,24 @@
+query ListThreadTranscripts(
+    $scope: Transcript.scope,
+    $thread_id: Transcript.thread_id,
+    $limit: Limit<256> = 256,
+    $after: Cursor?,
+) {
+    many transcripts from Transcript
+        where scope == $scope
+          && thread_id == $thread_id
+        order by checkpoint_ns asc, transcript_id asc
+        take $limit after $after
+
+    return Found {
+        transcripts: transcripts {
+            thread_id
+            checkpoint_ns
+            transcript_id
+            parent_transcript_id
+            fork_seq
+            last_seq
+        }
+    }
+    outcomes Found
+}

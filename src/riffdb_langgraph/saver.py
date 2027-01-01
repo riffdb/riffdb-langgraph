@@ -20,12 +20,19 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
     DeltaChannelHistory,
     PendingWrite,
+    TranscriptConflictError,
     get_checkpoint_id,
     get_checkpoint_metadata,
     writes_sort_key,
 )
 from langgraph.checkpoint.serde.base import SerializerProtocol
-from langgraph.checkpoint.serde.types import TASKS
+from langgraph.checkpoint.serde.types import (
+    TASKS,
+    _Transcript,
+    _TranscriptEntry,
+    _TranscriptRef,
+    _TranscriptWrite,
+)
 from riffdb_application import (
     AsyncApplicationTransport,
     AttemptBudget,
@@ -49,10 +56,14 @@ from riffdb_langgraph.generated.client import (
     DeleteCheckpointBlobsInput,
     DeleteCheckpointsInput,
     DeleteCheckpointWritesInput,
+    DeleteTranscriptEntriesInput,
+    DeleteTranscriptsInput,
     GetCheckpointBlobsParams,
     GetCheckpointByIdParams,
     GetLatestCheckpointParams,
     GetParentPendingSendsParams,
+    GetTranscriptMetaFoundTranscript,
+    GetTranscriptMetaParams,
     ListCheckpointsByScopeBeforeParams,
     ListCheckpointsByScopeParams,
     ListCheckpointsByThreadBeforeParams,
@@ -61,20 +72,32 @@ from riffdb_langgraph.generated.client import (
     ListCheckpointsByThreadParams,
     ListThreadBlobKeysParams,
     ListThreadCheckpointKeysParams,
+    ListThreadTranscriptEntryKeysParams,
+    ListThreadTranscriptsParams,
     ListThreadWriteKeysParams,
+    ListTranscriptEntriesParams,
     PutCheckpointBlobsInput,
     PutCheckpointInput,
     PutCheckpointWithBlobsInput,
     PutCheckpointWritesInput,
+    PutTranscriptEntriesInput,
+    PutTranscriptEntriesTranscriptConflict,
+    PutTranscriptMetaInput,
     RiffDBLangGraphClient,
+    TranscriptEntryInput,
+    TranscriptEntryKeyInput,
+    TranscriptKeyInput,
 )
 
 _DEFAULT_SCOPE = "global"
 _EMPTY_SERDE_TYPE = "empty"
 _BLOB_BATCH_MAX_COUNT = 128
-_BLOB_BATCH_MAX_BYTES = 2_097_152
+_BLOB_BATCH_MAX_BYTES = 1_572_864
 _WRITE_BATCH_MAX_COUNT = 256
-_WRITE_BATCH_MAX_BYTES = 2_097_152
+_WRITE_BATCH_MAX_BYTES = 1_835_008
+_TRANSCRIPT_BATCH_MAX_COUNT = 128
+_TRANSCRIPT_BATCH_MAX_BYTES = 1_048_576
+_TRANSCRIPT_ENTRY_PAGE_SIZE = 12
 _DELETE_BATCH_MAX_COUNT = 256
 _GET_BLOBS_CHUNK_SIZE = 12
 _LIST_PAGE_SIZE = 4
@@ -151,6 +174,29 @@ def _chunk_writes(writes: Sequence[CheckpointWriteInput]) -> list[tuple[Checkpoi
         if current and (
             len(current) >= _WRITE_BATCH_MAX_COUNT
             or current_bytes + item_bytes > _WRITE_BATCH_MAX_BYTES
+        ):
+            chunks.append(tuple(current))
+            current = [item]
+            current_bytes = item_bytes
+        else:
+            current.append(item)
+            current_bytes += item_bytes
+    if current:
+        chunks.append(tuple(current))
+    return chunks
+
+
+def _chunk_transcript_entries(
+    entries: Sequence[TranscriptEntryInput],
+) -> list[tuple[TranscriptEntryInput, ...]]:
+    chunks: list[tuple[TranscriptEntryInput, ...]] = []
+    current: list[TranscriptEntryInput] = []
+    current_bytes = 0
+    for item in entries:
+        item_bytes = canonical_value_encoded_length(encode_value(item, TranscriptEntryInput))
+        if current and (
+            len(current) >= _TRANSCRIPT_BATCH_MAX_COUNT
+            or current_bytes + item_bytes > _TRANSCRIPT_BATCH_MAX_BYTES
         ):
             chunks.append(tuple(current))
             current = [item]
@@ -1022,6 +1068,446 @@ class RiffDBCheckpointSaver(
             blobs,
         )
 
+    def _extract_transcript_writes(self, values: Mapping[str, Any]) -> dict[str, _TranscriptWrite]:
+        writes: dict[str, _TranscriptWrite] = {}
+        for k, v in values.items():
+            if isinstance(v, _TranscriptRef):
+                writes[k] = _TranscriptWrite(v.transcript_id, v.head, v.head)
+            elif isinstance(v, _TranscriptWrite):
+                writes[k] = v
+        return writes
+
+    def _checkpoint_transcript_refs_sync(
+        self,
+        client: RiffDBLangGraphClient,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+        channels: Sequence[str],
+    ) -> tuple[bool, dict[str, _TranscriptRef]]:
+        if not checkpoint_id:
+            return False, {}
+        res = client.get_checkpoint_by_id(
+            GetCheckpointByIdParams(
+                scope=self._scope,
+                thread_id=thread_id,
+                checkpoint_ns=checkpoint_ns,
+                checkpoint_id=checkpoint_id,
+            ),
+            options=self._query_options(),
+        )
+        cp_row = res.value.checkpoint
+        if cp_row is None:
+            return False, {}
+        loaded_cp: dict[str, Any] = self.serde.loads_typed(
+            (cp_row.checkpoint_serde_type, cp_row.checkpoint_payload)
+        )
+        versions: Mapping[str, Any] = loaded_cp.get("channel_versions", {})
+        blob_keys_by_ch: dict[str, str] = {
+            ch: _make_blob_key(ch, versions[ch]) for ch in channels if ch in versions
+        }
+        if not blob_keys_by_ch:
+            return True, {}
+        key_list = list(blob_keys_by_ch.values())
+        loaded_blobs: dict[str, tuple[str, bytes]] = {}
+        for i in range(0, len(key_list), _GET_BLOBS_CHUNK_SIZE):
+            blob_res = client.get_checkpoint_blobs(
+                GetCheckpointBlobsParams(
+                    scope=self._scope,
+                    thread_id=thread_id,
+                    checkpoint_ns=checkpoint_ns,
+                    blob_keys=tuple(key_list[i : i + _GET_BLOBS_CHUNK_SIZE]),
+                ),
+                options=self._query_options(),
+            )
+            for b in blob_res.value.blobs:
+                loaded_blobs[b.blob_key] = (b.serde_type, b.payload)
+        refs: dict[str, _TranscriptRef] = {}
+        for ch, bkey in blob_keys_by_ch.items():
+            raw = loaded_blobs.get(bkey)
+            if raw is not None and raw[0] != _EMPTY_SERDE_TYPE:
+                val = self.serde.loads_typed(raw)
+                if isinstance(val, _TranscriptRef):
+                    refs[ch] = val
+        return True, refs
+
+    async def _checkpoint_transcript_refs_async(
+        self,
+        client: AsyncRiffDBLangGraphClient,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+        channels: Sequence[str],
+    ) -> tuple[bool, dict[str, _TranscriptRef]]:
+        if not checkpoint_id:
+            return False, {}
+        res = await client.get_checkpoint_by_id(
+            GetCheckpointByIdParams(
+                scope=self._scope,
+                thread_id=thread_id,
+                checkpoint_ns=checkpoint_ns,
+                checkpoint_id=checkpoint_id,
+            ),
+            options=self._query_options(),
+        )
+        cp_row = res.value.checkpoint
+        if cp_row is None:
+            return False, {}
+        loaded_cp: dict[str, Any] = self.serde.loads_typed(
+            (cp_row.checkpoint_serde_type, cp_row.checkpoint_payload)
+        )
+        versions: Mapping[str, Any] = loaded_cp.get("channel_versions", {})
+        blob_keys_by_ch: dict[str, str] = {
+            ch: _make_blob_key(ch, versions[ch]) for ch in channels if ch in versions
+        }
+        if not blob_keys_by_ch:
+            return True, {}
+        key_list = list(blob_keys_by_ch.values())
+        loaded_blobs: dict[str, tuple[str, bytes]] = {}
+        for i in range(0, len(key_list), _GET_BLOBS_CHUNK_SIZE):
+            blob_res = await client.get_checkpoint_blobs(
+                GetCheckpointBlobsParams(
+                    scope=self._scope,
+                    thread_id=thread_id,
+                    checkpoint_ns=checkpoint_ns,
+                    blob_keys=tuple(key_list[i : i + _GET_BLOBS_CHUNK_SIZE]),
+                ),
+                options=self._query_options(),
+            )
+            for b in blob_res.value.blobs:
+                loaded_blobs[b.blob_key] = (b.serde_type, b.payload)
+        refs: dict[str, _TranscriptRef] = {}
+        for ch, bkey in blob_keys_by_ch.items():
+            raw = loaded_blobs.get(bkey)
+            if raw is not None and raw[0] != _EMPTY_SERDE_TYPE:
+                val = self.serde.loads_typed(raw)
+                if isinstance(val, _TranscriptRef):
+                    refs[ch] = val
+        return True, refs
+
+    def _validate_and_stage_transcripts(
+        self,
+        thread_id: str,
+        checkpoint_ns: str,
+        writes: Mapping[str, _TranscriptWrite],
+        new_versions: ChannelVersions,
+        parent_heads: Mapping[str, int],
+        metas: Mapping[str, GetTranscriptMetaFoundTranscript | None],
+    ) -> tuple[Sequence[TranscriptEntryInput], Sequence[PutTranscriptMetaInput]]:
+        seen_tids: set[str] = set()
+        staged_entries: list[TranscriptEntryInput] = []
+        staged_metas: list[PutTranscriptMetaInput] = []
+        for k, w in writes.items():
+            tid = w.transcript_id
+            if tid in seen_tids:
+                raise ValueError(f"transcript {tid}: written twice in one put")
+            seen_tids.add(tid)
+            if w.entries and k not in new_versions:
+                raise ValueError(f"transcript {tid}: entries on unversioned channel {k}")
+            if (w.parent_transcript_id is None) != (w.fork_seq is None):
+                raise ValueError(f"transcript {tid}: parent_transcript_id and fork_seq go together")
+            given: tuple[str, int] | None = (
+                None
+                if w.parent_transcript_id is None
+                else (w.parent_transcript_id, int(w.fork_seq))  # type: ignore[arg-type]
+            )
+            meta = metas.get(tid)
+            if meta is not None:
+                fork: tuple[str, int] | None = (
+                    None
+                    if meta.parent_transcript_id is None
+                    else (meta.parent_transcript_id, int(meta.fork_seq))  # type: ignore[arg-type]
+                )
+                if given is not None and given != fork:
+                    raise ValueError(f"transcript {tid}: fork point differs from its own")
+                if k not in new_versions:
+                    if not (w.base == w.head and 0 <= w.head <= meta.last_seq):
+                        raise ValueError(
+                            f"transcript {tid}: a carried pointer must name stored "
+                            f"entries, got head {w.head}"
+                        )
+                    continue
+                if tid not in parent_heads:
+                    raise ValueError(
+                        f"transcript {tid}: the parent checkpoint does not point at it"
+                    )
+                if w.base != parent_heads[tid]:
+                    raise ValueError(
+                        f"transcript {tid}: base {w.base} is not the parent "
+                        f"checkpoint's head {parent_heads[tid]}"
+                    )
+            else:
+                if k not in new_versions:
+                    raise ValueError(
+                        f"transcript {tid}: a carried pointer must name a stored transcript"
+                    )
+                if given is not None:
+                    parent_tid, fork_seq = given
+                    if parent_tid == tid:
+                        raise ValueError(f"transcript {tid}: cannot fork from itself")
+                    parent_meta = metas.get(parent_tid)
+                    if parent_meta is None or not (0 <= fork_seq <= parent_meta.last_seq):
+                        raise ValueError(
+                            f"transcript {tid}: no stored parent entry at fork_seq {fork_seq}"
+                        )
+                    if parent_heads.get(parent_tid, -1) < fork_seq:
+                        raise ValueError(
+                            f"transcript {tid}: the parent checkpoint does not point at "
+                            f"{parent_tid} through fork_seq {fork_seq}"
+                        )
+                fork = given
+                expected_base = given[1] if given is not None else 0
+                if w.base != expected_base:
+                    raise ValueError(
+                        f"transcript {tid}: base of a new transcript must be its "
+                        f"fork_seq or 0, got {w.base}"
+                    )
+            seqs = [e.seq for e in w.entries]
+            if w.head < w.base or seqs != list(range(w.base + 1, w.head + 1)):
+                raise ValueError(
+                    f"transcript {tid}: entries must be seqs {w.base + 1}..{w.head}, got {seqs}"
+                )
+            if w.entries:
+                for e in w.entries:
+                    serde_type, payload = self.serde.dumps_typed(e.value)
+                    staged_entries.append(
+                        TranscriptEntryInput(
+                            scope=self._scope,
+                            thread_id=thread_id,
+                            checkpoint_ns=checkpoint_ns,
+                            transcript_id=tid,
+                            seq=e.seq,
+                            message_id=e.message_id,
+                            serde_type=serde_type,
+                            payload=payload,
+                        )
+                    )
+            if w.entries or meta is None:
+                staged_metas.append(
+                    PutTranscriptMetaInput(
+                        request_id=str(uuid4()),
+                        scope=self._scope,
+                        thread_id=thread_id,
+                        checkpoint_ns=checkpoint_ns,
+                        transcript_id=tid,
+                        parent_transcript_id=fork[0] if fork is not None else None,
+                        fork_seq=fork[1] if fork is not None else None,
+                        last_seq=w.head,
+                    )
+                )
+        return staged_entries, staged_metas
+
+    def _put_transcripts_sync(
+        self,
+        client: RiffDBLangGraphClient,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        new_versions: ChannelVersions,
+    ) -> Checkpoint:
+        values: Mapping[str, Any] = checkpoint.get("channel_values", {})
+        writes = self._extract_transcript_writes(values)
+        if not writes:
+            return checkpoint
+        for w in writes.values():
+            for e in w.entries:
+                if not (isinstance(e.message_id, str) and e.message_id):
+                    raise ValueError(
+                        f"transcript {w.transcript_id}: entry {e.seq} needs a non-empty message_id"
+                    )
+        configurable = config["configurable"]
+        thread_id = str(configurable["thread_id"])
+        checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
+        checkpoint_id = str(checkpoint["id"])
+        parent_checkpoint_id = str(configurable.get("checkpoint_id") or "")
+        replaced = checkpoint.copy()
+        replaced["channel_values"] = {
+            **values,
+            **{k: _TranscriptRef(w.transcript_id, w.head) for k, w in writes.items()},
+        }
+        channels = list(writes.keys())
+        exists, stored_refs = self._checkpoint_transcript_refs_sync(
+            client, thread_id, checkpoint_ns, checkpoint_id, channels
+        )
+        if exists:
+            for k, w in writes.items():
+                if stored_refs.get(k) != _TranscriptRef(w.transcript_id, w.head):
+                    raise ValueError(
+                        f"replay of checkpoint {checkpoint_id} changes the pointer on {k}"
+                    )
+                if w.entries:
+                    min_seq = min(e.seq for e in w.entries) - 1
+                    max_seq = max(e.seq for e in w.entries)
+                    stored_mids: dict[int, str] = {}
+                    for page in client.list_transcript_entries_pages(
+                        ListTranscriptEntriesParams(
+                            scope=self._scope,
+                            thread_id=thread_id,
+                            checkpoint_ns=checkpoint_ns,
+                            transcript_id=w.transcript_id,
+                            min_seq=min_seq,
+                            max_seq=max_seq,
+                            limit=_TRANSCRIPT_ENTRY_PAGE_SIZE,
+                        ),
+                        max_pages=_MAX_PAGES,
+                        options=self._query_options(),
+                    ):
+                        for row in page.value.entries:
+                            stored_mids[row.seq] = row.message_id
+                    for e in w.entries:
+                        if stored_mids.get(e.seq) != e.message_id:
+                            raise TranscriptConflictError(
+                                f"replay of checkpoint {checkpoint_id} changes entry {e.seq} "
+                                f"of transcript {w.transcript_id}"
+                            )
+            return replaced
+        _, parent_refs = self._checkpoint_transcript_refs_sync(
+            client, thread_id, checkpoint_ns, parent_checkpoint_id, channels
+        )
+        parent_heads = {r.transcript_id: r.head for r in parent_refs.values()}
+        tids_to_fetch: set[str] = {w.transcript_id for w in writes.values()}
+        for w in writes.values():
+            if w.parent_transcript_id is not None:
+                tids_to_fetch.add(w.parent_transcript_id)
+        metas: dict[str, GetTranscriptMetaFoundTranscript | None] = {}
+        for tid in tids_to_fetch:
+            mres = client.get_transcript_meta(
+                GetTranscriptMetaParams(
+                    scope=self._scope,
+                    thread_id=thread_id,
+                    checkpoint_ns=checkpoint_ns,
+                    transcript_id=tid,
+                ),
+                options=self._query_options(),
+            )
+            metas[tid] = mres.value.transcript
+        staged_entries, staged_metas = self._validate_and_stage_transcripts(
+            thread_id, checkpoint_ns, writes, new_versions, parent_heads, metas
+        )
+        if staged_entries:
+            for chunk in _chunk_transcript_entries(staged_entries):
+                eres = client.put_transcript_entries(
+                    PutTranscriptEntriesInput(
+                        request_id=str(uuid4()),
+                        scope=self._scope,
+                        thread_id=thread_id,
+                        checkpoint_ns=checkpoint_ns,
+                        entries=chunk,
+                    )
+                )
+                if isinstance(eres.outcome, PutTranscriptEntriesTranscriptConflict):
+                    raise TranscriptConflictError("transcript already holds an entry in range")
+                self._record_commit(eres.commit_sequence)
+        for meta_input in staged_metas:
+            mput = client.put_transcript_meta(meta_input)
+            self._record_commit(mput.commit_sequence)
+        return replaced
+
+    async def _put_transcripts_async(
+        self,
+        client: AsyncRiffDBLangGraphClient,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        new_versions: ChannelVersions,
+    ) -> Checkpoint:
+        values: Mapping[str, Any] = checkpoint.get("channel_values", {})
+        writes = self._extract_transcript_writes(values)
+        if not writes:
+            return checkpoint
+        for w in writes.values():
+            for e in w.entries:
+                if not (isinstance(e.message_id, str) and e.message_id):
+                    raise ValueError(
+                        f"transcript {w.transcript_id}: entry {e.seq} needs a non-empty message_id"
+                    )
+        configurable = config["configurable"]
+        thread_id = str(configurable["thread_id"])
+        checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
+        checkpoint_id = str(checkpoint["id"])
+        parent_checkpoint_id = str(configurable.get("checkpoint_id") or "")
+        replaced = checkpoint.copy()
+        replaced["channel_values"] = {
+            **values,
+            **{k: _TranscriptRef(w.transcript_id, w.head) for k, w in writes.items()},
+        }
+        channels = list(writes.keys())
+        exists, stored_refs = await self._checkpoint_transcript_refs_async(
+            client, thread_id, checkpoint_ns, checkpoint_id, channels
+        )
+        if exists:
+            for k, w in writes.items():
+                if stored_refs.get(k) != _TranscriptRef(w.transcript_id, w.head):
+                    raise ValueError(
+                        f"replay of checkpoint {checkpoint_id} changes the pointer on {k}"
+                    )
+                if w.entries:
+                    min_seq = min(e.seq for e in w.entries) - 1
+                    max_seq = max(e.seq for e in w.entries)
+                    stored_mids: dict[int, str] = {}
+                    pages = await client.list_transcript_entries_pages(
+                        ListTranscriptEntriesParams(
+                            scope=self._scope,
+                            thread_id=thread_id,
+                            checkpoint_ns=checkpoint_ns,
+                            transcript_id=w.transcript_id,
+                            min_seq=min_seq,
+                            max_seq=max_seq,
+                            limit=_TRANSCRIPT_ENTRY_PAGE_SIZE,
+                        ),
+                        max_pages=_MAX_PAGES,
+                        options=self._query_options(),
+                    )
+                    for page in pages:
+                        for row in page.value.entries:
+                            stored_mids[row.seq] = row.message_id
+                    for e in w.entries:
+                        if stored_mids.get(e.seq) != e.message_id:
+                            raise TranscriptConflictError(
+                                f"replay of checkpoint {checkpoint_id} changes entry {e.seq} "
+                                f"of transcript {w.transcript_id}"
+                            )
+            return replaced
+        _, parent_refs = await self._checkpoint_transcript_refs_async(
+            client, thread_id, checkpoint_ns, parent_checkpoint_id, channels
+        )
+        parent_heads = {r.transcript_id: r.head for r in parent_refs.values()}
+        tids_to_fetch: set[str] = {w.transcript_id for w in writes.values()}
+        for w in writes.values():
+            if w.parent_transcript_id is not None:
+                tids_to_fetch.add(w.parent_transcript_id)
+        metas: dict[str, GetTranscriptMetaFoundTranscript | None] = {}
+        for tid in tids_to_fetch:
+            mres = await client.get_transcript_meta(
+                GetTranscriptMetaParams(
+                    scope=self._scope,
+                    thread_id=thread_id,
+                    checkpoint_ns=checkpoint_ns,
+                    transcript_id=tid,
+                ),
+                options=self._query_options(),
+            )
+            metas[tid] = mres.value.transcript
+        staged_entries, staged_metas = self._validate_and_stage_transcripts(
+            thread_id, checkpoint_ns, writes, new_versions, parent_heads, metas
+        )
+        if staged_entries:
+            for chunk in _chunk_transcript_entries(staged_entries):
+                eres = await client.put_transcript_entries(
+                    PutTranscriptEntriesInput(
+                        request_id=str(uuid4()),
+                        scope=self._scope,
+                        thread_id=thread_id,
+                        checkpoint_ns=checkpoint_ns,
+                        entries=chunk,
+                    )
+                )
+                if isinstance(eres.outcome, PutTranscriptEntriesTranscriptConflict):
+                    raise TranscriptConflictError("transcript already holds an entry in range")
+                self._record_commit(eres.commit_sequence)
+        for meta_input in staged_metas:
+            mput = await client.put_transcript_meta(meta_input)
+            self._record_commit(mput.commit_sequence)
+        return replaced
+
     def put(
         self,
         config: RunnableConfig,
@@ -1029,6 +1515,8 @@ class RiffDBCheckpointSaver(
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        client = self._sync_app()
+        effective_checkpoint = self._put_transcripts_sync(client, config, checkpoint, new_versions)
         (
             thread_id,
             checkpoint_ns,
@@ -1039,8 +1527,7 @@ class RiffDBCheckpointSaver(
             md_serde_type,
             md_payload,
             blobs,
-        ) = self._prepare_put(config, checkpoint, metadata, new_versions)
-        client = self._sync_app()
+        ) = self._prepare_put(config, effective_checkpoint, metadata, new_versions)
         if not blobs:
             res = client.put_checkpoint(
                 PutCheckpointInput(
@@ -1101,6 +1588,10 @@ class RiffDBCheckpointSaver(
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        client = await self._async_app()
+        effective_checkpoint = await self._put_transcripts_async(
+            client, config, checkpoint, new_versions
+        )
         (
             thread_id,
             checkpoint_ns,
@@ -1111,8 +1602,7 @@ class RiffDBCheckpointSaver(
             md_serde_type,
             md_payload,
             blobs,
-        ) = self._prepare_put(config, checkpoint, metadata, new_versions)
-        client = await self._async_app()
+        ) = self._prepare_put(config, effective_checkpoint, metadata, new_versions)
         if not blobs:
             res = await client.put_checkpoint(
                 PutCheckpointInput(
@@ -1463,11 +1953,119 @@ class RiffDBCheckpointSaver(
         client = self._sync_app()
         cp_keys, blob_keys, write_keys = self._collect_thread_keys_sync(client, thread_id)
         self._delete_keys_sync(client, cp_keys, blob_keys, write_keys)
+        entry_keys: list[TranscriptEntryKeyInput] = []
+        for page in client.list_thread_transcript_entry_keys_pages(
+            ListThreadTranscriptEntryKeysParams(
+                scope=self._scope, thread_id=thread_id, limit=_KEY_LIST_PAGE_SIZE
+            ),
+            max_pages=_MAX_PAGES,
+            options=self._query_options(),
+        ):
+            for e in page.value.entries:
+                entry_keys.append(
+                    TranscriptEntryKeyInput(
+                        scope=self._scope,
+                        thread_id=e.thread_id,
+                        checkpoint_ns=e.checkpoint_ns,
+                        transcript_id=e.transcript_id,
+                        seq=e.seq,
+                    )
+                )
+        for i in range(0, len(entry_keys), _DELETE_BATCH_MAX_COUNT):
+            d_e = client.delete_transcript_entries(
+                DeleteTranscriptEntriesInput(
+                    request_id=str(uuid4()),
+                    scope=self._scope,
+                    keys=tuple(entry_keys[i : i + _DELETE_BATCH_MAX_COUNT]),
+                )
+            )
+            self._record_commit(d_e.commit_sequence)
+        t_keys: list[TranscriptKeyInput] = []
+        for tpage in client.list_thread_transcripts_pages(
+            ListThreadTranscriptsParams(
+                scope=self._scope, thread_id=thread_id, limit=_KEY_LIST_PAGE_SIZE
+            ),
+            max_pages=_MAX_PAGES,
+            options=self._query_options(),
+        ):
+            for t in tpage.value.transcripts:
+                t_keys.append(
+                    TranscriptKeyInput(
+                        scope=self._scope,
+                        thread_id=t.thread_id,
+                        checkpoint_ns=t.checkpoint_ns,
+                        transcript_id=t.transcript_id,
+                    )
+                )
+        for i in range(0, len(t_keys), _DELETE_BATCH_MAX_COUNT):
+            d_t = client.delete_transcripts(
+                DeleteTranscriptsInput(
+                    request_id=str(uuid4()),
+                    scope=self._scope,
+                    keys=tuple(t_keys[i : i + _DELETE_BATCH_MAX_COUNT]),
+                )
+            )
+            self._record_commit(d_t.commit_sequence)
 
     async def adelete_thread(self, thread_id: str) -> None:
         client = await self._async_app()
         cp_keys, blob_keys, write_keys = await self._collect_thread_keys_async(client, thread_id)
         await self._delete_keys_async(client, cp_keys, blob_keys, write_keys)
+        entry_keys: list[TranscriptEntryKeyInput] = []
+        e_pages = await client.list_thread_transcript_entry_keys_pages(
+            ListThreadTranscriptEntryKeysParams(
+                scope=self._scope, thread_id=thread_id, limit=_KEY_LIST_PAGE_SIZE
+            ),
+            max_pages=_MAX_PAGES,
+            options=self._query_options(),
+        )
+        for page in e_pages:
+            for e in page.value.entries:
+                entry_keys.append(
+                    TranscriptEntryKeyInput(
+                        scope=self._scope,
+                        thread_id=e.thread_id,
+                        checkpoint_ns=e.checkpoint_ns,
+                        transcript_id=e.transcript_id,
+                        seq=e.seq,
+                    )
+                )
+        for i in range(0, len(entry_keys), _DELETE_BATCH_MAX_COUNT):
+            d_e = await client.delete_transcript_entries(
+                DeleteTranscriptEntriesInput(
+                    request_id=str(uuid4()),
+                    scope=self._scope,
+                    keys=tuple(entry_keys[i : i + _DELETE_BATCH_MAX_COUNT]),
+                )
+            )
+            self._record_commit(d_e.commit_sequence)
+        t_keys: list[TranscriptKeyInput] = []
+        t_pages = await client.list_thread_transcripts_pages(
+            ListThreadTranscriptsParams(
+                scope=self._scope, thread_id=thread_id, limit=_KEY_LIST_PAGE_SIZE
+            ),
+            max_pages=_MAX_PAGES,
+            options=self._query_options(),
+        )
+        for tpage in t_pages:
+            for t in tpage.value.transcripts:
+                t_keys.append(
+                    TranscriptKeyInput(
+                        scope=self._scope,
+                        thread_id=t.thread_id,
+                        checkpoint_ns=t.checkpoint_ns,
+                        transcript_id=t.transcript_id,
+                    )
+                )
+        for i in range(0, len(t_keys), _DELETE_BATCH_MAX_COUNT):
+            d_t = await client.delete_transcripts(
+                DeleteTranscriptsInput(
+                    request_id=str(uuid4()),
+                    scope=self._scope,
+                    keys=tuple(t_keys[i : i + _DELETE_BATCH_MAX_COUNT]),
+                )
+            )
+            self._record_commit(d_t.commit_sequence)
 
     def delete_for_runs(self, run_ids: Sequence[str]) -> None:
         run_id_set = {str(r) for r in run_ids if r}
@@ -1662,6 +2260,68 @@ class RiffDBCheckpointSaver(
                     )
                     self._record_commit(w_res.commit_sequence)
 
+        for tpage in client.list_thread_transcripts_pages(
+            ListThreadTranscriptsParams(
+                scope=self._scope, thread_id=source_thread_id, limit=_KEY_LIST_PAGE_SIZE
+            ),
+            max_pages=_MAX_PAGES,
+            options=self._query_options(),
+        ):
+            for t in tpage.value.transcripts:
+                floor = t.fork_seq if t.fork_seq is not None else 0
+                if t.last_seq > floor:
+                    copied_entries: list[TranscriptEntryInput] = []
+                    for epage in client.list_transcript_entries_pages(
+                        ListTranscriptEntriesParams(
+                            scope=self._scope,
+                            thread_id=source_thread_id,
+                            checkpoint_ns=t.checkpoint_ns,
+                            transcript_id=t.transcript_id,
+                            min_seq=floor,
+                            max_seq=t.last_seq,
+                            limit=_TRANSCRIPT_ENTRY_PAGE_SIZE,
+                        ),
+                        max_pages=_MAX_PAGES,
+                        options=self._query_options(),
+                    ):
+                        for row in epage.value.entries:
+                            copied_entries.append(
+                                TranscriptEntryInput(
+                                    scope=self._scope,
+                                    thread_id=target_thread_id,
+                                    checkpoint_ns=t.checkpoint_ns,
+                                    transcript_id=t.transcript_id,
+                                    seq=row.seq,
+                                    message_id=row.message_id,
+                                    serde_type=row.serde_type,
+                                    payload=row.payload,
+                                )
+                            )
+                    for e_chunk in _chunk_transcript_entries(copied_entries):
+                        e_res = client.put_transcript_entries(
+                            PutTranscriptEntriesInput(
+                                request_id=str(uuid4()),
+                                scope=self._scope,
+                                thread_id=target_thread_id,
+                                checkpoint_ns=t.checkpoint_ns,
+                                entries=e_chunk,
+                            )
+                        )
+                        self._record_commit(e_res.commit_sequence)
+                m_res = client.put_transcript_meta(
+                    PutTranscriptMetaInput(
+                        request_id=str(uuid4()),
+                        scope=self._scope,
+                        thread_id=target_thread_id,
+                        checkpoint_ns=t.checkpoint_ns,
+                        transcript_id=t.transcript_id,
+                        parent_transcript_id=t.parent_transcript_id,
+                        fork_seq=t.fork_seq,
+                        last_seq=t.last_seq,
+                    )
+                )
+                self._record_commit(m_res.commit_sequence)
+
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         if source_thread_id == target_thread_id:
             return
@@ -1777,6 +2437,70 @@ class RiffDBCheckpointSaver(
                     )
                     self._record_commit(w_res.commit_sequence)
 
+        t_pages = await client.list_thread_transcripts_pages(
+            ListThreadTranscriptsParams(
+                scope=self._scope, thread_id=source_thread_id, limit=_KEY_LIST_PAGE_SIZE
+            ),
+            max_pages=_MAX_PAGES,
+            options=self._query_options(),
+        )
+        for tpage in t_pages:
+            for t in tpage.value.transcripts:
+                floor = t.fork_seq if t.fork_seq is not None else 0
+                if t.last_seq > floor:
+                    copied_entries: list[TranscriptEntryInput] = []
+                    e_pages = await client.list_transcript_entries_pages(
+                        ListTranscriptEntriesParams(
+                            scope=self._scope,
+                            thread_id=source_thread_id,
+                            checkpoint_ns=t.checkpoint_ns,
+                            transcript_id=t.transcript_id,
+                            min_seq=floor,
+                            max_seq=t.last_seq,
+                            limit=_TRANSCRIPT_ENTRY_PAGE_SIZE,
+                        ),
+                        max_pages=_MAX_PAGES,
+                        options=self._query_options(),
+                    )
+                    for epage in e_pages:
+                        for row in epage.value.entries:
+                            copied_entries.append(
+                                TranscriptEntryInput(
+                                    scope=self._scope,
+                                    thread_id=target_thread_id,
+                                    checkpoint_ns=t.checkpoint_ns,
+                                    transcript_id=t.transcript_id,
+                                    seq=row.seq,
+                                    message_id=row.message_id,
+                                    serde_type=row.serde_type,
+                                    payload=row.payload,
+                                )
+                            )
+                    for e_chunk in _chunk_transcript_entries(copied_entries):
+                        e_res = await client.put_transcript_entries(
+                            PutTranscriptEntriesInput(
+                                request_id=str(uuid4()),
+                                scope=self._scope,
+                                thread_id=target_thread_id,
+                                checkpoint_ns=t.checkpoint_ns,
+                                entries=e_chunk,
+                            )
+                        )
+                        self._record_commit(e_res.commit_sequence)
+                m_res = await client.put_transcript_meta(
+                    PutTranscriptMetaInput(
+                        request_id=str(uuid4()),
+                        scope=self._scope,
+                        thread_id=target_thread_id,
+                        checkpoint_ns=t.checkpoint_ns,
+                        transcript_id=t.transcript_id,
+                        parent_transcript_id=t.parent_transcript_id,
+                        fork_seq=t.fork_seq,
+                        last_seq=t.last_seq,
+                    )
+                )
+                self._record_commit(m_res.commit_sequence)
+
     def prune(
         self,
         thread_ids: Sequence[str],
@@ -1838,6 +2562,159 @@ class RiffDBCheckpointSaver(
                 wk for wk in write_keys if wk.checkpoint_id != latest_by_ns.get(wk.checkpoint_ns)
             ]
             await self._delete_keys_async(client, delete_cp_keys, [], delete_write_keys)
+
+    def get_transcript(self, *, config: RunnableConfig, ref: _TranscriptRef) -> _Transcript:
+        client = self._sync_app()
+        configurable = config["configurable"]
+        thread_id = str(configurable["thread_id"])
+        checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
+        own_meta = client.get_transcript_meta(
+            GetTranscriptMetaParams(
+                scope=self._scope,
+                thread_id=thread_id,
+                checkpoint_ns=checkpoint_ns,
+                transcript_id=ref.transcript_id,
+            ),
+            options=self._query_options(),
+        ).value.transcript
+        has_later = own_meta is not None and own_meta.last_seq > ref.head
+        entries: list[_TranscriptEntry] = []
+        tid: str | None = ref.transcript_id
+        head = ref.head
+        visited: set[str] = set()
+        while tid is not None and tid not in visited:
+            visited.add(tid)
+            meta = (
+                own_meta
+                if tid == ref.transcript_id
+                else client.get_transcript_meta(
+                    GetTranscriptMetaParams(
+                        scope=self._scope,
+                        thread_id=thread_id,
+                        checkpoint_ns=checkpoint_ns,
+                        transcript_id=tid,
+                    ),
+                    options=self._query_options(),
+                ).value.transcript
+            )
+            if meta is None:
+                break
+            floor = meta.fork_seq if meta.fork_seq is not None else 0
+            if head > floor:
+                for page in client.list_transcript_entries_pages(
+                    ListTranscriptEntriesParams(
+                        scope=self._scope,
+                        thread_id=thread_id,
+                        checkpoint_ns=checkpoint_ns,
+                        transcript_id=tid,
+                        min_seq=floor,
+                        max_seq=head,
+                        limit=_TRANSCRIPT_ENTRY_PAGE_SIZE,
+                    ),
+                    max_pages=_MAX_PAGES,
+                    options=self._query_options(),
+                ):
+                    for row in page.value.entries:
+                        entries.append(
+                            _TranscriptEntry(
+                                row.seq,
+                                row.message_id,
+                                self.serde.loads_typed((row.serde_type, row.payload)),
+                            )
+                        )
+            if meta.parent_transcript_id is not None and meta.fork_seq is not None:
+                tid = meta.parent_transcript_id
+                head = min(head, meta.fork_seq)
+            else:
+                tid = None
+        if len(entries) != ref.head:
+            raise ValueError(
+                f"transcript {ref.transcript_id}: {len(entries)} entries through head {ref.head}"
+            )
+        return _Transcript(
+            ref.transcript_id,
+            sorted(entries, key=lambda e: e.seq),
+            has_later,
+        )
+
+    async def aget_transcript(self, *, config: RunnableConfig, ref: _TranscriptRef) -> _Transcript:
+        client = await self._async_app()
+        configurable = config["configurable"]
+        thread_id = str(configurable["thread_id"])
+        checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
+        own_meta = (
+            await client.get_transcript_meta(
+                GetTranscriptMetaParams(
+                    scope=self._scope,
+                    thread_id=thread_id,
+                    checkpoint_ns=checkpoint_ns,
+                    transcript_id=ref.transcript_id,
+                ),
+                options=self._query_options(),
+            )
+        ).value.transcript
+        has_later = own_meta is not None and own_meta.last_seq > ref.head
+        entries: list[_TranscriptEntry] = []
+        tid: str | None = ref.transcript_id
+        head = ref.head
+        visited: set[str] = set()
+        while tid is not None and tid not in visited:
+            visited.add(tid)
+            meta = (
+                own_meta
+                if tid == ref.transcript_id
+                else (
+                    await client.get_transcript_meta(
+                        GetTranscriptMetaParams(
+                            scope=self._scope,
+                            thread_id=thread_id,
+                            checkpoint_ns=checkpoint_ns,
+                            transcript_id=tid,
+                        ),
+                        options=self._query_options(),
+                    )
+                ).value.transcript
+            )
+            if meta is None:
+                break
+            floor = meta.fork_seq if meta.fork_seq is not None else 0
+            if head > floor:
+                pages = await client.list_transcript_entries_pages(
+                    ListTranscriptEntriesParams(
+                        scope=self._scope,
+                        thread_id=thread_id,
+                        checkpoint_ns=checkpoint_ns,
+                        transcript_id=tid,
+                        min_seq=floor,
+                        max_seq=head,
+                        limit=_TRANSCRIPT_ENTRY_PAGE_SIZE,
+                    ),
+                    max_pages=_MAX_PAGES,
+                    options=self._query_options(),
+                )
+                for page in pages:
+                    for row in page.value.entries:
+                        entries.append(
+                            _TranscriptEntry(
+                                row.seq,
+                                row.message_id,
+                                self.serde.loads_typed((row.serde_type, row.payload)),
+                            )
+                        )
+            if meta.parent_transcript_id is not None and meta.fork_seq is not None:
+                tid = meta.parent_transcript_id
+                head = min(head, meta.fork_seq)
+            else:
+                tid = None
+        if len(entries) != ref.head:
+            raise ValueError(
+                f"transcript {ref.transcript_id}: {len(entries)} entries through head {ref.head}"
+            )
+        return _Transcript(
+            ref.transcript_id,
+            sorted(entries, key=lambda e: e.seq),
+            has_later,
+        )
 
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
