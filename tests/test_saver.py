@@ -8,6 +8,7 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, TASKS
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from riffdb_langgraph import RiffDBCheckpointSaver
 from riffdb_langgraph.generated.client import (
@@ -532,3 +533,88 @@ def test_legacy_pending_sends_migration_and_stategraph() -> None:
 
     res = graph.invoke({"log": ["init"]}, config={"configurable": {"thread_id": "graph-thread"}})
     assert res["log"] == ["init", "a:1", "b:2"]
+
+
+def test_interrupt_resume_and_full_saver_restart() -> None:
+    """Preserves human-in-the-loop interrupt/resume across a full checkpointer restart."""
+    shared_client = FakeLangGraphClient()
+    prepare_calls = 0
+
+    class ReviewState(TypedDict):
+        draft: str
+        approval: str
+        log: Annotated[list[str], operator.add]
+
+    def build_review_graph(checkpointer: RiffDBCheckpointSaver) -> Any:
+        def prepare(state: ReviewState) -> dict[str, Any]:
+            nonlocal prepare_calls
+            prepare_calls += 1
+            return {"draft": f"draft:{state['draft']}", "log": ["prepared"]}
+
+        def review(state: ReviewState) -> dict[str, Any]:
+            decision = interrupt({"action": "approve_draft", "draft": state["draft"]})
+            return {"approval": str(decision["status"]), "log": [f"reviewed:{decision['by']}"]}
+
+        def finalize(state: ReviewState) -> dict[str, Any]:
+            return {"log": [f"finalized:{state['approval']}:{state['draft']}"]}
+
+        builder: StateGraph[Any, Any, Any, Any] = StateGraph(ReviewState)
+        builder.add_node("prepare", prepare)
+        builder.add_node("review", review)
+        builder.add_node("finalize", finalize)
+        builder.add_edge(START, "prepare")
+        builder.add_edge("prepare", "review")
+        builder.add_edge("review", "finalize")
+        builder.add_edge("finalize", END)
+        return builder.compile(checkpointer=checkpointer)
+
+    thread_config: Any = {"configurable": {"thread_id": "approval-thread-restart"}}
+
+    # Phase 1: run until interrupt, then tear down the saver and compiled graph completely.
+    saver_before = RiffDBCheckpointSaver("riffdb://langgraph-development", scope="restart-scope")
+    saver_before._sync_client = shared_client  # type: ignore[assignment]
+
+    graph_before = build_review_graph(saver_before)
+    paused = graph_before.invoke(
+        {"draft": "release-notes", "approval": "", "log": ["start"]},
+        config=thread_config,
+    )
+    assert "__interrupt__" in paused
+    assert paused["__interrupt__"][0].value == {
+        "action": "approve_draft",
+        "draft": "draft:release-notes",
+    }
+    assert prepare_calls == 1
+    del graph_before
+    del saver_before
+
+    # Phase 2: fresh saver and freshly compiled graph (simulating full process restart).
+    saver_after = RiffDBCheckpointSaver("riffdb://langgraph-development", scope="restart-scope")
+    saver_after._sync_client = shared_client  # type: ignore[assignment]
+
+    graph_after = build_review_graph(saver_after)
+    snapshot = graph_after.get_state(thread_config)
+    assert snapshot.next == ("review",)
+    assert snapshot.values["draft"] == "draft:release-notes"
+    assert snapshot.tasks and snapshot.tasks[0].interrupts[0].value == {
+        "action": "approve_draft",
+        "draft": "draft:release-notes",
+    }
+
+    resumed = graph_after.invoke(
+        Command(resume={"status": "approved", "by": "reviewer-1"}),
+        config=thread_config,
+    )
+    assert "__interrupt__" not in resumed
+    assert resumed["approval"] == "approved"
+    assert resumed["log"] == [
+        "start",
+        "prepared",
+        "reviewed:reviewer-1",
+        "finalized:approved:draft:release-notes",
+    ]
+    # Earlier completed node must not re-run after restart.
+    assert prepare_calls == 1
+
+    history = list(graph_after.get_state_history(thread_config))
+    assert len(history) >= 3

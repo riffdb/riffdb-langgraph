@@ -14,7 +14,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.conformance import checkpointer_test, validate
 from langgraph.checkpoint.serde.types import TASKS
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langgraph.types import Command, Send, interrupt
 
 from riffdb_langgraph.saver import RiffDBCheckpointSaver
 
@@ -60,6 +60,101 @@ def _build_graph(saver: RiffDBCheckpointSaver) -> Any:
     builder.add_edge("worker", "finalize")
     builder.add_edge("finalize", END)
     return builder.compile(checkpointer=saver)
+
+
+class _ApprovalState(TypedDict):
+    draft: str
+    approval: str
+    log: Annotated[list[str], operator.add]
+
+
+def _build_interrupt_graph(
+    saver: RiffDBCheckpointSaver, *, prepare_counter: list[int] | None = None
+) -> Any:
+    def prepare(state: _ApprovalState) -> dict[str, Any]:
+        if prepare_counter is not None:
+            prepare_counter.append(1)
+        return {"draft": f"draft:{state['draft']}", "log": ["prepared"]}
+
+    def review(state: _ApprovalState) -> dict[str, Any]:
+        decision = interrupt({"action": "approve_draft", "draft": state["draft"]})
+        return {"approval": str(decision["status"]), "log": [f"reviewed:{decision['by']}"]}
+
+    def finalize(state: _ApprovalState) -> dict[str, Any]:
+        return {"log": [f"finalized:{state['approval']}:{state['draft']}"]}
+
+    builder: StateGraph[Any, Any, Any, Any] = StateGraph(_ApprovalState)
+    builder.add_node("prepare", prepare)
+    builder.add_node("review", review)
+    builder.add_node("finalize", finalize)
+    builder.add_edge(START, "prepare")
+    builder.add_edge("prepare", "review")
+    builder.add_edge("review", "finalize")
+    builder.add_edge("finalize", END)
+    return builder.compile(checkpointer=saver)
+
+
+_INTERRUPT_RESTART_SCOPE = "interrupt-restart-integration"
+_INTERRUPT_RESTART_THREAD = "approval-thread-restart-1"
+
+
+def _run_interrupt_pause(uri: str) -> dict[str, Any]:
+    prepare_calls: list[int] = []
+    with RiffDBCheckpointSaver(uri, scope=_INTERRUPT_RESTART_SCOPE) as saver:
+        graph = _build_interrupt_graph(saver, prepare_counter=prepare_calls)
+        config: Any = {"configurable": {"thread_id": _INTERRUPT_RESTART_THREAD}}
+        paused = graph.invoke(
+            {"draft": "launch-plan", "approval": "", "log": ["start"]},
+            config=config,
+        )
+        assert "__interrupt__" in paused
+        assert paused["__interrupt__"][0].value == {
+            "action": "approve_draft",
+            "draft": "draft:launch-plan",
+        }
+        assert len(prepare_calls) == 1
+        snapshot = graph.get_state(config)
+        assert snapshot.next == ("review",)
+        return {
+            "phase": "paused",
+            "thread_id": _INTERRUPT_RESTART_THREAD,
+            "interrupt": paused["__interrupt__"][0].value,
+        }
+
+
+def _run_interrupt_resume(uri: str) -> dict[str, Any]:
+    prepare_calls: list[int] = []
+    with RiffDBCheckpointSaver(uri, scope=_INTERRUPT_RESTART_SCOPE) as saver:
+        graph = _build_interrupt_graph(saver, prepare_counter=prepare_calls)
+        config: Any = {"configurable": {"thread_id": _INTERRUPT_RESTART_THREAD}}
+        snapshot = graph.get_state(config)
+        assert snapshot.next == ("review",)
+        assert snapshot.values["draft"] == "draft:launch-plan"
+        assert snapshot.tasks and snapshot.tasks[0].interrupts[0].value == {
+            "action": "approve_draft",
+            "draft": "draft:launch-plan",
+        }
+        resumed = graph.invoke(
+            Command(resume={"status": "approved", "by": "operator-after-restart"}),
+            config=config,
+        )
+        assert "__interrupt__" not in resumed
+        assert resumed["approval"] == "approved"
+        assert resumed["log"] == [
+            "start",
+            "prepared",
+            "reviewed:operator-after-restart",
+            "finalized:approved:draft:launch-plan",
+        ]
+        assert len(prepare_calls) == 0
+        history = list(graph.get_state_history(config))
+        assert len(history) >= 3
+        return {
+            "phase": "resumed",
+            "thread_id": _INTERRUPT_RESTART_THREAD,
+            "log": resumed["log"],
+            "history_depth": len(history),
+        }
 
 
 def _run_sync_smoke(uri: str) -> dict[str, Any]:
@@ -200,14 +295,26 @@ async def _run_conformance(uri: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    endpoint = args[0] if len(args) >= 1 else os.environ.get("RIFFDB_ENDPOINT", "")
-    cred_file = args[1] if len(args) >= 2 else os.environ.get("RIFFDB_CREDENTIAL_FILE", "")
+    mode = "all"
+    positional: list[str] = []
+    for arg in args:
+        if arg in {"--interrupt-pause", "--interrupt-resume", "--interrupt-resume-only"}:
+            mode = arg.removeprefix("--")
+        else:
+            positional.append(arg)
+    endpoint = positional[0] if len(positional) >= 1 else os.environ.get("RIFFDB_ENDPOINT", "")
+    cred_file = (
+        positional[1] if len(positional) >= 2 else os.environ.get("RIFFDB_CREDENTIAL_FILE", "")
+    )
     database = (
-        args[2] if len(args) >= 3 else os.environ.get("RIFFDB_DATABASE", "langgraph-development")
+        positional[2]
+        if len(positional) >= 3
+        else os.environ.get("RIFFDB_DATABASE", "langgraph-development")
     )
     if not endpoint or not cred_file:
         raise SystemExit(
             "usage: python -m riffdb_langgraph <endpoint> <credential_file> [database]"
+            " [--interrupt-pause|--interrupt-resume|--interrupt-resume-only]"
         )
 
     os.environ["RIFFDB_LANGGRAPH_ENDPOINT"] = endpoint
@@ -216,12 +323,44 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.pop("RIFFDB_TENANT", None)
 
     uri = f"riffdb://{database}"
+    if mode == "interrupt-pause":
+        output: dict[str, Any] = {
+            "database": database,
+            "interrupt_restart": _run_interrupt_pause(uri),
+        }
+        print(json.dumps(output, sort_keys=True))
+        return 0
+    if mode == "interrupt-resume-only":
+        output = {
+            "database": database,
+            "interrupt_restart": _run_interrupt_resume(uri),
+        }
+        print(json.dumps(output, sort_keys=True))
+        return 0
+    if mode == "interrupt-resume":
+        interrupt_summary = _run_interrupt_resume(uri)
+        sync_summary = _run_sync_smoke(uri)
+        async_summary = asyncio.run(_run_async_smoke(uri))
+        conformance_summary = asyncio.run(_run_conformance(uri))
+        output = {
+            "database": database,
+            "interrupt_restart": interrupt_summary,
+            "conformance": conformance_summary,
+            "sync_smoke": sync_summary,
+            "async_smoke": async_summary,
+        }
+        print(json.dumps(output, sort_keys=True))
+        return 0
+
+    _run_interrupt_pause(uri)
+    interrupt_summary = _run_interrupt_resume(uri)
     sync_summary = _run_sync_smoke(uri)
     async_summary = asyncio.run(_run_async_smoke(uri))
     conformance_summary = asyncio.run(_run_conformance(uri))
 
     output = {
         "database": database,
+        "interrupt_restart": interrupt_summary,
         "conformance": conformance_summary,
         "sync_smoke": sync_summary,
         "async_smoke": async_summary,

@@ -74,9 +74,13 @@ make check
 make conformance
 ```
 
-`make conformance` starts a disposable `riffdb dev` instance, runs sync and
-async `StateGraph` fan-out smoke tests, and executes the full
-`langgraph-checkpoint-conformance` validation suite against the live server.
+`make test` runs unit tests plus `test_restart_integration.py` (which starts a
+persistent `riffdb dev` server, pauses a `StateGraph` at `interrupt(...)` in a
+separate process, stops and restarts `riffdbd` against the persisted
+`.riffdb/dev` directory, and resumes with `Command(resume=...)` from a fresh
+process and `RiffDBCheckpointSaver`). `make conformance` runs interrupt/resume,
+sync and async `StateGraph` fan-out smoke tests, and the full
+`langgraph-checkpoint-conformance` validation suite against a live server.
 
 ## RiffDB compatibility CI
 
