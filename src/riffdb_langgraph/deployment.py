@@ -31,7 +31,7 @@ def _package_version() -> str:
     try:
         return version(_PACKAGE_NAME)
     except PackageNotFoundError:
-        return "0.3.1"
+        return "0.3.3"
 
 
 def _has_no_symlinks(root: Path) -> bool:

@@ -1064,29 +1064,29 @@ wheels = [
 
 [[package]]
 name = "riffdb"
-version = "0.3.1"
+version = "0.3.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "riffdb-application" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/1d/1417d171a4fbde1d3a7f7ceed2c12294315f4a2d0ca419080affe77e97ed/riffdb-0.3.1-py3-none-any.whl", hash = "sha256:f230f163115c3eb660340ef9288bfadefc3ba42c338724bab394685b3d201138", size = 6431, upload-time = "2027-01-01T01:30:25.802Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/4e/4f73f819089ce2fab52fb12e6440c7fc20d649ae661284a0646b32744d75/riffdb-0.3.3-py3-none-any.whl", hash = "sha256:774fadd48518f85f6bab51b7cc575c2de554d806e69a105c17acde3e403cb502", size = 6432, upload-time = "2027-01-02T06:23:55.063Z" },
 ]
 
 [[package]]
 name = "riffdb-application"
-version = "0.3.1"
+version = "0.3.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d9/df/99405f50afff1734e2140662d80d7348b73bd07b516f818b88db88374661/riffdb_application-0.3.1.tar.gz", hash = "sha256:e7e69b86f57877848c5a748784f1718b06d49698166b16ca7c87e75c638520d2", size = 1999350, upload-time = "2027-01-01T01:30:26.521Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/e0/b5efc857f53280cb87fcf11f3316bcb98cfa42f93f950ccb9988141712aa/riffdb_application-0.3.3.tar.gz", hash = "sha256:16d6c4f099f354dc837d7b8ba6b09800c6d229dcd5f471e3a874a0e323c42bba", size = 2013964, upload-time = "2027-01-02T06:23:55.842Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/4b/d22c08d2103cc0bd6f39c4ea8904901dd225e1aaaee6d63e59c8ece77cab/riffdb_application-0.3.1-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:0d3b3d4f2e7d1aaeed6758ae2521dc626a3fa2a7b5411f923033fd1af0a3d937", size = 2535745, upload-time = "2027-01-01T01:30:14.194Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/96/2a22ad083aa51595d464647957bd963d74d82920c3dc3351f9d8b621f6d7/riffdb_application-0.3.1-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:ae311538ca74f716ec9409c7444217e22110042f6b1b68da9527e9b93cdda709", size = 2644771, upload-time = "2027-01-01T01:30:17.992Z" },
-    { url = "https://files.pythonhosted.org/packages/43/38/e3b3c5c26c40ace38a83112da2923d0e21fd9fa2d0d65833ecb664b37a43/riffdb_application-0.3.1-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:60f549296171b5c4be8e40daa735e38c95f8a5a419f90a1cb1cb1a16143538b5", size = 2745521, upload-time = "2027-01-01T01:30:22.275Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/06/f67949f48947d3b78ac35b0559d347cbde56118aacdeda94c4de2cfcd5b7/riffdb_application-0.3.3-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:c675e9ad75b18bbd289681ba547f0855a6cb42e301292d08eb88f51325db1121", size = 2536649, upload-time = "2027-01-02T06:23:43.833Z" },
+    { url = "https://files.pythonhosted.org/packages/be/b0/36c253cbaafba3663440cd7d0d1405243764c83094d22090cd1b7b495830/riffdb_application-0.3.3-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:68e4f3186892c1518229e6deda2a648a0b1326990eeeb6dd40d21b370b02ddf0", size = 2645522, upload-time = "2027-01-02T06:23:47.461Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/b5/ed0280e10295432ccb19ca7540fbed9fb94d9b81abd2e8733cb2cd3e39ec/riffdb_application-0.3.3-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:6fb5059fe4466952b1c570fdf3c49c9b61eb3070e199de4d22976f4f80f88683", size = 2746327, upload-time = "2027-01-02T06:23:51.305Z" },
 ]
 
 [[package]]
 name = "riffdb-langgraph"
-version = "0.3.1"
+version = "0.3.3"
 source = { editable = "." }
 dependencies = [
     { name = "langgraph-checkpoint" },
@@ -1106,7 +1106,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "langgraph-checkpoint", specifier = ">=3.0.0" },
-    { name = "riffdb", specifier = "~=0.3.1" },
+    { name = "riffdb", specifier = "~=0.3.3" },
 ]
 
 [package.metadata.requires-dev]
